@@ -103,7 +103,7 @@ services:
   rekor-server:
     build:
       context: ..
-      dockerfile: fulcio/mtce2e/Dockerfile.rekor
+      dockerfile: rekor/Dockerfile
     command: [
       "serve",
       "--trillian_log_server.address=trillian-log-server",
