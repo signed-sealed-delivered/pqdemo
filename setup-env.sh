@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+#
+# Copyright 2026 The Sigstore Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# E2E Test Environment Setup
+# Generates keys and starts the docker-compose stack.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/common.sh"
+
+KEYS_DIR="${SCRIPT_DIR}/keys"
+TEST_ARTIFACTS_DIR="${SCRIPT_DIR}/test-artifacts"
+COSIGN_BINARY="${COSIGN_BINARY:-$(cd "${SCRIPT_DIR}/../cosign" && pwd)/cosign}"
+
+# ── Prereq check ────────────────────────────────────────────────────────────
+
+check_prereqs() {
+    log_info "Checking prerequisites..."
+    local missing=()
+    for cmd in docker openssl curl jq; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+    if [[ ! -f "${COSIGN_BINARY}" ]]; then
+        missing+=("cosign (expected at ${COSIGN_BINARY})")
+    fi
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        log_error "Missing required tools: ${missing[*]}"
+        exit 1
+    fi
+    log_info "All prerequisites satisfied"
+}
+
+# ── Key generation ───────────────────────────────────────────────────────────
+
+gen_ecdsa_key() {
+    local path="$1" label="$2"
+    if [[ ! -f "${path}" ]]; then
+        openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${path}"
+        log_info "Generated ${label}"
+    else
+        log_info "Using existing ${label}"
+    fi
+}
+
+gen_mldsa_key() {
+    local path="$1" label="$2"
+    if [[ ! -f "${path}" ]]; then
+        if openssl genpkey -algorithm ML-DSA-65 -out "${path}" 2>/dev/null; then
+            log_info "Generated ${label}"
+        else
+            log_warn "Could not generate ML-DSA-65 key (requires OpenSSL 3.5+)"
+            return 1
+        fi
+    else
+        log_info "Using existing ${label}"
+    fi
+}
+
+generate_keys() {
+    log_info "Generating signing keys..."
+    mkdir -p "${KEYS_DIR}"
+
+    log_info "OpenSSL version: $(openssl version | awk '{print $2}')"
+
+    gen_ecdsa_key "${KEYS_DIR}/ca-ecdsa.pem"  "Fulcio CA ECDSA key"
+
+    # --- Fulcio fileca self-signed CA certificate ---
+    if [[ ! -f "${KEYS_DIR}/ca-cert.pem" ]]; then
+        openssl req -new -x509 -key "${KEYS_DIR}/ca-ecdsa.pem" \
+            -out "${KEYS_DIR}/ca-cert.pem" \
+            -days 365 \
+            -subj "/CN=E2E Test CA/O=Sigstore/C=US" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+        log_info "Generated Fulcio CA certificate"
+    else
+        log_info "Using existing Fulcio CA certificate"
+    fi
+
+    # --- Fulcio alt key (ML-DSA-65) for hybrid X.509 certs ---
+    if ! gen_mldsa_key "${KEYS_DIR}/ca-mldsa.pem" "Fulcio CA ML-DSA key"; then
+        log_warn "Hybrid certificate mode will not be available"
+        touch "${KEYS_DIR}/.no-pq-keys"
+    fi
+    # Extract ML-DSA public key (needed for trusted root)
+    if [[ -f "${KEYS_DIR}/ca-mldsa.pem" && ! -f "${KEYS_DIR}/ca-mldsa-pub.pem" ]]; then
+        openssl pkey -in "${KEYS_DIR}/ca-mldsa.pem" \
+            -pubout -out "${KEYS_DIR}/ca-mldsa-pub.pem" 2>/dev/null
+        log_info "Extracted CA ML-DSA public key"
+    fi
+
+    gen_ecdsa_key "${KEYS_DIR}/mtc-ecdsa.pem"   "MTC subtree ECDSA key"
+    gen_mldsa_key "${KEYS_DIR}/mtc-mldsa.pem"   "MTC subtree ML-DSA key"   || log_warn "MTC hybrid subtree signatures will not be available"
+    gen_ecdsa_key "${KEYS_DIR}/rekor-ecdsa.pem" "Rekor ECDSA key"
+    gen_mldsa_key "${KEYS_DIR}/rekor-mldsa.pem" "Rekor ML-DSA key"         || log_warn "Rekor hybrid SETs will not be available"
+
+    # --- CT log ECDSA key (legacy-encrypted SEC1 PEM, for ctfe_init / ct_server) ---
+    # The ct_server uses the trillian pemfile loader which expects the traditional
+    # OpenSSL SEC1 format with DEK-Info header, not PKCS#8 encrypted PEM.
+    if [[ ! -f "${KEYS_DIR}/ctfe-ecdsa.pem" ]]; then
+        openssl ecparam -genkey -name prime256v1 -noout | \
+            openssl ec -aes256 -passout pass:foobar \
+            -out "${KEYS_DIR}/ctfe-ecdsa.pem" 2>/dev/null
+        openssl ec -in "${KEYS_DIR}/ctfe-ecdsa.pem" -passin pass:foobar \
+            -pubout -out "${KEYS_DIR}/ctfe-pub.pem" 2>/dev/null
+        log_info "Generated CT log ECDSA key pair"
+    else
+        log_info "Using existing CT log ECDSA key"
+    fi
+
+    log_info "=== Key summary ==="
+    log_info "  Fulcio CA ECDSA:   keys/ca-ecdsa.pem"
+    log_info "  Fulcio CA cert:    keys/ca-cert.pem"
+    log_info "  Fulcio CA ML-DSA:  keys/ca-mldsa.pem $([ -f "${KEYS_DIR}/ca-mldsa.pem" ] || echo '(MISSING)')"
+    log_info "  MTC ECDSA:         keys/mtc-ecdsa.pem"
+    log_info "  MTC ML-DSA:        keys/mtc-mldsa.pem $([ -f "${KEYS_DIR}/mtc-mldsa.pem" ] || echo '(MISSING)')"
+    log_info "  Rekor ECDSA:       keys/rekor-ecdsa.pem"
+    log_info "  Rekor ML-DSA:      keys/rekor-mldsa.pem $([ -f "${KEYS_DIR}/rekor-mldsa.pem" ] || echo '(MISSING)')"
+    log_info "  CT log ECDSA:      keys/ctfe-ecdsa.pem (keys/ctfe-pub.pem)"
+}
+
+# ── Stack startup ────────────────────────────────────────────────────────────
+
+wait_for_service() {
+    local name="$1" url="$2" compose_service="$3"
+    shift 3
+    log_info "Waiting for ${name}..."
+    for i in {1..30}; do
+        if curl -sf "$@" "${url}" > /dev/null 2>&1; then
+            log_info "${name} is ready"
+            return
+        fi
+        [[ $i -eq 30 ]] && { log_error "${name} did not become ready"; docker compose -p pqdemo logs "${compose_service}"; exit 1; }
+        sleep 2
+    done
+}
+
+start_stack() {
+    log_info "Starting pqdemo docker-compose stack..."
+    cd "${SCRIPT_DIR}"
+    docker compose -p pqdemo up -d --build
+
+    wait_for_service "Dex"        http://localhost:8888/auth/healthz         dex-idp
+    wait_for_service "Rekor"      http://localhost:3000/api/v1/log/publicKey rekor-server
+    wait_for_service "Fulcio"     http://localhost:5555/healthz              fulcio-server
+    wait_for_service "CT server"  https://localhost:6962/healthz             ct_server -k
+
+    log_info "All services are healthy"
+}
+
+# ── Trust config ─────────────────────────────────────────────────────────────
+
+create_trust_config() {
+    log_info "Creating trusted root and signing config..."
+    mkdir -p "${TEST_ARTIFACTS_DIR}"
+
+    # Fulcio root certificate
+    curl -s http://localhost:5555/api/v1/rootCert > "${TEST_ARTIFACTS_DIR}/root.pem"
+
+    # Rekor public keys
+    local rekor_keys_json
+    rekor_keys_json=$(curl -s http://localhost:3000/api/v1/log/publicKeys 2>/dev/null)
+    local rekor_keys_count
+    rekor_keys_count=$(echo "${rekor_keys_json}" | jq 'length' 2>/dev/null || echo "0")
+
+    if [[ "${rekor_keys_count}" -ge 1 ]]; then
+        echo "${rekor_keys_json}" | jq -r '.[0]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+    fi
+    if [[ "${rekor_keys_count}" -ge 2 ]]; then
+        echo "${rekor_keys_json}" | jq -r '.[1]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem"
+        log_info "Rekor has ${rekor_keys_count} signing keys (hybrid mode confirmed)"
+    fi
+
+    if ! grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem" 2>/dev/null; then
+        curl -s http://localhost:3000/api/v1/log/publicKey > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+    fi
+
+    # Build rekor args (include both keys if available)
+    local rekor_args="--rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem,start-time=2026-01-01T00:00:00Z"
+    if [[ -f "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" ]] && \
+       grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" 2>/dev/null; then
+        rekor_args="${rekor_args} --rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem,start-time=2026-01-01T00:00:00Z"
+    fi
+
+    # CT log public key (generated by generate_keys, mounted into ctfe_init)
+    local ctfe_pub="${KEYS_DIR}/ctfe-pub.pem"
+
+    # Include ML-DSA alt public key if available (for hybrid cert verification)
+    local fulcio_spec="url=http://localhost:5555,certificate-chain=${TEST_ARTIFACTS_DIR}/root.pem"
+    if [[ -f "${KEYS_DIR}/ca-mldsa-pub.pem" ]]; then
+        fulcio_spec="${fulcio_spec},alt-public-key=${KEYS_DIR}/ca-mldsa-pub.pem"
+        log_info "Including CA ML-DSA alt public key in trusted root"
+    fi
+
+    # shellcheck disable=SC2086
+    "${COSIGN_BINARY}" trusted-root create \
+        --fulcio="${fulcio_spec}" \
+        ${rekor_args} \
+        --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
+        --mtc="url=http://localhost:5555,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --out="${TEST_ARTIFACTS_DIR}/trusted-root.json"
+
+    "${COSIGN_BINARY}" signing-config create \
+        --fulcio="url=http://localhost:5555,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --rekor-config=ANY \
+        --out="${TEST_ARTIFACTS_DIR}/signing-config.json"
+
+    log_info "Trust configuration written to test-artifacts/"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+main() {
+    log_info "=== E2E Test Environment Setup ==="
+
+    check_prereqs
+    generate_keys
+    start_stack
+    create_trust_config
+
+    log_info "=== Setup complete ==="
+    log_info "Run individual tests:"
+    log_info "  ./test-tlog.sh"
+    log_info "  ./test-hybrid.sh"
+    log_info "  ./test-mtc.sh"
+    log_info "Or run all: ./run-all-tests.sh"
+    log_info "Teardown: ./teardown-env.sh"
+}
+
+main "$@"

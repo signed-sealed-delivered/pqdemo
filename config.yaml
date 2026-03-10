@@ -1,0 +1,41 @@
+# Copyright 2026 The Sigstore Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# E2E Test Configuration
+# Single Fulcio instance serving tlog, hybrid, and MTC signing modes.
+
+# MTC batching configuration
+mtc-batching:
+  enabled: true
+  batch-size: 5
+  batch-interval: 2s
+  max-queue-size: 1000
+
+# MTC Subtree Signers (Hybrid: classical + post-quantum)
+mtc-subtree-signers:
+  - key-source: "file"
+    file-key-path: "/etc/keys/mtc-ecdsa.pem"
+    enabled: true
+  - key-source: "file"
+    file-key-path: "/etc/keys/mtc-mldsa.pem"
+    enabled: true
+
+# OIDC Issuers
+oidc-issuers:
+  http://dex-idp:8888/auth:
+    issuer-url: http://dex-idp:8888/auth
+    client-id: fulcio
+    type: email
+    contact: test@sigstore.dev
+    description: "Local Dex for e2e testing"
