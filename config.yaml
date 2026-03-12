@@ -18,8 +18,8 @@
 # MTC batching configuration
 mtc-batching:
   enabled: true
-  batch-size: 5
-  batch-interval: 2s
+  batch-size: 1000
+  batch-interval: 5s
   max-queue-size: 1000
 
 # MTC Subtree Signers (Hybrid: classical + post-quantum)

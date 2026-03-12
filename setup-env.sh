@@ -50,10 +50,10 @@ check_prereqs() {
 # ── Key generation ───────────────────────────────────────────────────────────
 
 gen_ecdsa_key() {
-    local path="$1" label="$2"
+    local path="$1" label="$2" curve="${3:-P-384}"
     if [[ ! -f "${path}" ]]; then
-        openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${path}"
-        log_info "Generated ${label}"
+        openssl genpkey -algorithm EC -pkeyopt "ec_paramgen_curve:${curve}" -out "${path}"
+        log_info "Generated ${label} (${curve})"
     else
         log_info "Using existing ${label}"
     fi
@@ -106,9 +106,9 @@ generate_keys() {
         log_info "Extracted CA ML-DSA public key"
     fi
 
-    gen_ecdsa_key "${KEYS_DIR}/mtc-ecdsa.pem"   "MTC subtree ECDSA key"
+    gen_ecdsa_key "${KEYS_DIR}/mtc-ecdsa.pem"   "MTC subtree ECDSA key"  "P-256"
     gen_mldsa_key "${KEYS_DIR}/mtc-mldsa.pem"   "MTC subtree ML-DSA key"   || log_warn "MTC hybrid subtree signatures will not be available"
-    gen_ecdsa_key "${KEYS_DIR}/rekor-ecdsa.pem" "Rekor ECDSA key"
+    gen_ecdsa_key "${KEYS_DIR}/rekor-ecdsa.pem" "Rekor ECDSA key"        "P-256"
     gen_mldsa_key "${KEYS_DIR}/rekor-mldsa.pem" "Rekor ML-DSA key"         || log_warn "Rekor hybrid SETs will not be available"
 
     # --- CT log ECDSA key (legacy-encrypted SEC1 PEM, for ctfe_init / ct_server) ---

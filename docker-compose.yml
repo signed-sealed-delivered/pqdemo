@@ -155,8 +155,8 @@ services:
       "--ct-log.tls-ca-cert=/config/tls/ca.crt",
       "--mtc-batching-enabled=true",
       "--rekor-url=http://rekor-server:3000",
-      "--mtc-batch-interval=2s",
-      "--mtc-batch-size-threshold=5",
+      "--mtc-batch-interval=5s",
+      "--mtc-batch-size-threshold=1000",
     ]
     restart: always
     ports:
