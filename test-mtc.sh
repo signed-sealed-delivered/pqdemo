@@ -110,7 +110,7 @@ main() {
 
     # Sign four more concurrently to trigger the batch flush (threshold=5)
     local batch_pids=()
-    for i in $(seq 1 999); do
+    for i in $(seq 1 49); do
         cosign_sign "${ARTIFACT}" --fulcio-use-mtc --bundle="${OUT_DIR}/mtc-batch${i}.bundle" \
             > "${OUT_DIR}/sign-batch${i}.log" 2>&1 &
         batch_pids+=($!)

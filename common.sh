@@ -16,6 +16,17 @@
 
 # Shared helpers — sourced by all e2e scripts.
 
+# Resolve the docker compose command (plugin v2 preferred, falls back to v1).
+if docker compose version &>/dev/null 2>&1; then
+    DOCKER_COMPOSE="docker compose"
+elif command -v docker-compose &>/dev/null; then
+    DOCKER_COMPOSE="docker-compose"
+else
+    echo "ERROR: neither 'docker compose' nor 'docker-compose' found" >&2
+    exit 1
+fi
+export DOCKER_COMPOSE
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'

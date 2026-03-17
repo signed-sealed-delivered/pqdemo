@@ -147,7 +147,7 @@ wait_for_service() {
             log_info "${name} is ready"
             return
         fi
-        [[ $i -eq 30 ]] && { log_error "${name} did not become ready"; docker compose -p pqdemo logs "${compose_service}"; exit 1; }
+        [[ $i -eq 30 ]] && { log_error "${name} did not become ready"; ${DOCKER_COMPOSE} -p pqdemo logs "${compose_service}"; exit 1; }
         sleep 2
     done
 }
@@ -155,7 +155,7 @@ wait_for_service() {
 start_stack() {
     log_info "Starting pqdemo docker-compose stack..."
     cd "${SCRIPT_DIR}"
-    docker compose -p pqdemo up -d --build
+    ${DOCKER_COMPOSE} -p pqdemo up -d --build
 
     wait_for_service "Dex"        http://localhost:8888/auth/healthz         dex-idp
     wait_for_service "Rekor"      http://localhost:3000/api/v1/log/publicKey rekor-server

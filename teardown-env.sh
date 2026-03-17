@@ -26,7 +26,7 @@ source "${SCRIPT_DIR}/common.sh"
 log_info "=== E2E Test Environment Teardown ==="
 
 cd "${SCRIPT_DIR}"
-docker compose -p pqdemo down -v
+${DOCKER_COMPOSE} -p pqdemo down -v
 log_info "Stack stopped and volumes removed"
 
 if [[ "${SKIP_ARTIFACT_CLEANUP:-0}" == "1" ]]; then
