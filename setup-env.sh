@@ -20,14 +20,21 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+ROOT_DIR="$(dirname "${SCRIPT_DIR}")"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/common.sh"
 
 KEYS_DIR="${SCRIPT_DIR}/keys"
 TEST_ARTIFACTS_DIR="${SCRIPT_DIR}/test-artifacts"
-COSIGN_BINARY="${COSIGN_BINARY:-$(cd "${SCRIPT_DIR}/../cosign" && pwd)/cosign}"
+COSIGN_BINARY="${COSIGN_BINARY:-${ROOT_DIR}/cosign/cosign}"
 
 # ── Prereq check ────────────────────────────────────────────────────────────
+
+GITHUB_ORG="signed-sealed-delivered"
+
+REQUIRED_REPOS=(cosign rekor fulcio protobuf-specs sigstore sigstore-go)
+
+REQUIRED_BRANCH="securitycon"
 
 check_prereqs() {
     log_info "Checking prerequisites..."
@@ -37,8 +44,54 @@ check_prereqs() {
             missing+=("$cmd")
         fi
     done
+
+    local repos_ok=true
+    for repo in "${REQUIRED_REPOS[@]}"; do
+        local dir="${ROOT_DIR}/${repo}"
+        local url="git@github.com:${GITHUB_ORG}/${repo}.git"
+
+        if [[ ! -d "${dir}" ]]; then
+            log_warn "Required repo '${repo}' not found at ${dir}"
+            read -r -p "  Clone ${url} (branch ${REQUIRED_BRANCH})? [y/N] " answer
+            if [[ "${answer,,}" == "y" ]]; then
+                git clone --branch "${REQUIRED_BRANCH}" "${url}" "${dir}" \
+                    || { log_error "Failed to clone ${repo}"; repos_ok=false; continue; }
+                log_info "Cloned ${repo} (${REQUIRED_BRANCH})"
+            else
+                log_error "Cannot proceed without ${repo}"
+                repos_ok=false
+            fi
+        else
+            local current_branch
+            current_branch=$(git -C "${dir}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+            if [[ "${current_branch}" != "${REQUIRED_BRANCH}" ]]; then
+                log_warn "${repo} is on branch '${current_branch}', expected '${REQUIRED_BRANCH}'"
+                read -r -p "  Switch ${repo} to branch ${REQUIRED_BRANCH}? [y/N] " answer
+                if [[ "${answer,,}" == "y" ]]; then
+                    git -C "${dir}" checkout "${REQUIRED_BRANCH}" \
+                        || { log_error "Failed to switch ${repo} to ${REQUIRED_BRANCH}"; repos_ok=false; continue; }
+                    log_info "Switched ${repo} to ${REQUIRED_BRANCH}"
+                else
+                    log_warn "Continuing with ${repo} on '${current_branch}' — build/test may fail"
+                fi
+            fi
+        fi
+    done
+
+    if [[ "${repos_ok}" != "true" ]]; then
+        log_error "One or more required repos are missing; aborting"
+        exit 1
+    fi
+
     if [[ ! -f "${COSIGN_BINARY}" ]]; then
-        missing+=("cosign (expected at ${COSIGN_BINARY})")
+        log_warn "cosign binary not found at ${COSIGN_BINARY}"
+        read -r -p "  Build it now (make cosign-pq-circl in ${ROOT_DIR}/cosign)? [y/N] " answer
+        if [[ "${answer,,}" == "y" ]]; then
+            make -C "${ROOT_DIR}/cosign" cosign-pq-circl \
+                || { log_error "Failed to build cosign"; missing+=("cosign"); }
+        else
+            missing+=("cosign (expected at ${COSIGN_BINARY})")
+        fi
     fi
     if [[ ${#missing[@]} -gt 0 ]]; then
         log_error "Missing required tools: ${missing[*]}"

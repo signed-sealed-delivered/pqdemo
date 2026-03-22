@@ -21,16 +21,20 @@ and SETs signed by both keys.
 
 - Docker (with compose v2)
 - OpenSSL ≥ 3.5 (for ML-DSA key generation; classical-only fallback otherwise)
-- `cosign` binary built from `../cosign/`
-- `curl`, `jq`
+- `curl`, `jq`, `git`, `make`
 
 ## Quick start
 
 ```bash
-# 1. Build cosign (from the cosign sub-repo)
-cd ../cosign && make cosign-pq-circl && cd -
+# 1. Clone pqdemo into an empty directory
+git clone git@github.com:signed-sealed-delivered/pqdemo <workspace>
+cd <workspace>/pqdemo
 
-# 2. Set up the environment (generates keys, starts stack)
+# 2. Set up the environment
+#    setup-env.sh will offer to clone the required repos
+#    (rekor, fulcio, cosign, sigstore, sigstore-go, protobuf-specs)
+#    from signed-sealed-delivered on the securitycon branch, and to
+#    build the cosign binary, before generating keys and starting the stack.
 ./setup-env.sh
 
 # 3. Run all tests
