@@ -28,6 +28,9 @@ KEYS_DIR="${SCRIPT_DIR}/keys"
 TEST_ARTIFACTS_DIR="${SCRIPT_DIR}/test-artifacts"
 COSIGN_BINARY="${COSIGN_BINARY:-${ROOT_DIR}/cosign/cosign}"
 
+# Mode: v1 (default) or tiles
+MODE="${1:-v1}"
+
 # ── Prereq check ────────────────────────────────────────────────────────────
 
 GITHUB_ORG="signed-sealed-delivered"
@@ -134,6 +137,22 @@ generate_keys() {
 
     gen_ecdsa_key "${KEYS_DIR}/ca-ecdsa.pem"  "Fulcio CA ECDSA key"
 
+    # For tiles mode, also generate Ed25519 Rekor signing key
+    if [[ "${MODE}" == "tiles" ]]; then
+        if [[ ! -f "${KEYS_DIR}/rekor-ed25519.pem" ]]; then
+            openssl genpkey -algorithm Ed25519 -out "${KEYS_DIR}/rekor-ed25519.pem" 2>/dev/null
+            openssl pkey -in "${KEYS_DIR}/rekor-ed25519.pem" -pubout \
+                -out "${KEYS_DIR}/rekor-ed25519-pub.pem" 2>/dev/null
+            log_info "Generated Rekor Ed25519 key pair for tiles mode"
+        else
+            log_info "Using existing Rekor Ed25519 key"
+            if [[ ! -f "${KEYS_DIR}/rekor-ed25519-pub.pem" ]]; then
+                openssl pkey -in "${KEYS_DIR}/rekor-ed25519.pem" -pubout \
+                    -out "${KEYS_DIR}/rekor-ed25519-pub.pem" 2>/dev/null
+            fi
+        fi
+    fi
+
     # --- Fulcio fileca self-signed CA certificate ---
     if [[ ! -f "${KEYS_DIR}/ca-cert.pem" ]]; then
         openssl req -new -x509 -key "${KEYS_DIR}/ca-ecdsa.pem" \
@@ -206,14 +225,34 @@ wait_for_service() {
 }
 
 start_stack() {
-    log_info "Starting pqdemo docker-compose stack..."
     cd "${SCRIPT_DIR}"
-    ${DOCKER_COMPOSE} -p pqdemo up -d --build
 
-    wait_for_service "Dex"        http://localhost:8888/auth/healthz         dex-idp
-    wait_for_service "Rekor"      http://localhost:3000/api/v1/log/publicKey rekor-server
-    wait_for_service "Fulcio"     http://localhost:5555/healthz              fulcio-server
-    wait_for_service "CT server"  https://localhost:6962/healthz             ct_server -k
+    if [[ "${MODE}" == "tiles" ]]; then
+        log_info "Starting pqdemo-tiles docker-compose stack (Rekor v2)..."
+        ${DOCKER_COMPOSE} -f docker-compose-tiles.yml -p pqdemo-tiles up -d --build
+
+        wait_for_service "Dex"          http://localhost:8888/auth/healthz dex-idp
+        wait_for_service "Fulcio"       http://localhost:5555/healthz      fulcio-server
+        wait_for_service "CT server"    https://localhost:6962/healthz     ct_server -k
+
+        log_info "Waiting for Rekor tiles..."
+        for i in {1..30}; do
+            if ${DOCKER_COMPOSE} -f docker-compose-tiles.yml exec -T rekor-tiles test -f /tiles-data/checkpoint 2>/dev/null; then
+                log_info "Rekor tiles is ready"
+                break
+            fi
+            [[ $i -eq 30 ]] && { log_error "Rekor tiles did not start"; ${DOCKER_COMPOSE} -f docker-compose-tiles.yml logs rekor-tiles; exit 1; }
+            sleep 2
+        done
+    else
+        log_info "Starting pqdemo docker-compose stack (Rekor v1)..."
+        ${DOCKER_COMPOSE} -p pqdemo up -d --build
+
+        wait_for_service "Dex"        http://localhost:8888/auth/healthz         dex-idp
+        wait_for_service "Rekor"      http://localhost:3000/api/v1/log/publicKey rekor-server
+        wait_for_service "Fulcio"     http://localhost:5555/healthz              fulcio-server
+        wait_for_service "CT server"  https://localhost:6962/healthz             ct_server -k
+    fi
 
     log_info "All services are healthy"
 }
@@ -224,57 +263,110 @@ create_trust_config() {
     log_info "Creating trusted root and signing config..."
     mkdir -p "${TEST_ARTIFACTS_DIR}"
 
-    # Fulcio root certificate
-    curl -s http://localhost:5555/api/v1/rootCert > "${TEST_ARTIFACTS_DIR}/root.pem"
+    if [[ "${MODE}" == "tiles" ]]; then
+        # Tiles mode: Merge Fulcio config (from cosign) with Rekor config (from gen_rekor_trust_config.sh)
+        # We need both because:
+        # - cosign handles Fulcio CA configuration correctly
+        # - gen_rekor_trust_config.sh handles C2SP key ID computation for tiles correctly
 
-    # Rekor public keys
-    local rekor_keys_json
-    rekor_keys_json=$(curl -s http://localhost:3000/api/v1/log/publicKeys 2>/dev/null)
-    local rekor_keys_count
-    rekor_keys_count=$(echo "${rekor_keys_json}" | jq 'length' 2>/dev/null || echo "0")
+        # Get Fulcio root certificate
+        curl -s http://localhost:5555/api/v1/rootCert > "${TEST_ARTIFACTS_DIR}/root.pem"
 
-    if [[ "${rekor_keys_count}" -ge 1 ]]; then
-        echo "${rekor_keys_json}" | jq -r '.[0]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+        # Generate Fulcio-only trusted-root using cosign (with CT log)
+        local ctfe_pub="${KEYS_DIR}/ctfe-pub.pem"
+        "${COSIGN_BINARY}" trusted-root create \
+            --fulcio="url=http://localhost:5555,certificate-chain=${TEST_ARTIFACTS_DIR}/root.pem" \
+            --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
+            --out="${TEST_ARTIFACTS_DIR}/fulcio-only.json"
+
+        # Generate Rekor-only trusted-root using gen_rekor_trust_config.sh (C2SP key IDs)
+        local config_script="${SCRIPT_DIR}/gen_rekor_trust_config.sh"
+        local source_script="${ROOT_DIR}/rekor-tiles/test-hybrid-keys/test-hybrid-keys/gen_rekor_trust_config.sh"
+
+        if [[ ! -f "${config_script}" ]] && [[ -f "${source_script}" ]]; then
+            cp "${source_script}" "${config_script}"
+            chmod +x "${config_script}"
+            log_info "Copied trust config generator script"
+        fi
+
+        "${config_script}" \
+            --hostname "localhost" \
+            --base-url "http://localhost:3100" \
+            --output-dir "${TEST_ARTIFACTS_DIR}" \
+            "${KEYS_DIR}/rekor-ed25519-pub.pem" \
+            "${KEYS_DIR}/rekor-mldsa-pub.pem"
+
+        # Merge Fulcio CA from fulcio-only.json with tlogs from trusted-root.json
+        jq -s '.[0] * {certificateAuthorities: .[1].certificateAuthorities}' \
+            "${TEST_ARTIFACTS_DIR}/trusted-root.json" \
+            "${TEST_ARTIFACTS_DIR}/fulcio-only.json" \
+            > "${TEST_ARTIFACTS_DIR}/merged-root.json"
+        mv "${TEST_ARTIFACTS_DIR}/merged-root.json" "${TEST_ARTIFACTS_DIR}/trusted-root.json"
+        rm -f "${TEST_ARTIFACTS_DIR}/fulcio-only.json"
+
+        log_info "Merged Fulcio CA with Rekor tlogs in trusted-root.json"
+
+        # Generate signing-config.json using cosign
+        "${COSIGN_BINARY}" signing-config create \
+            --fulcio="url=http://localhost:5555,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo-tiles" \
+            --rekor="url=http://localhost:3100,api-version=2,start-time=2026-01-01T00:00:00Z,operator=pqdemo-tiles" \
+            --rekor-config=ANY \
+            --out="${TEST_ARTIFACTS_DIR}/signing-config.json"
+
+    else
+        # V1 mode: use cosign trusted-root create
+        # Fulcio root certificate
+        curl -s http://localhost:5555/api/v1/rootCert > "${TEST_ARTIFACTS_DIR}/root.pem"
+
+        # Rekor public keys
+        local rekor_keys_json
+        rekor_keys_json=$(curl -s http://localhost:3000/api/v1/log/publicKeys 2>/dev/null)
+        local rekor_keys_count
+        rekor_keys_count=$(echo "${rekor_keys_json}" | jq 'length' 2>/dev/null || echo "0")
+
+        if [[ "${rekor_keys_count}" -ge 1 ]]; then
+            echo "${rekor_keys_json}" | jq -r '.[0]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+        fi
+        if [[ "${rekor_keys_count}" -ge 2 ]]; then
+            echo "${rekor_keys_json}" | jq -r '.[1]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem"
+            log_info "Rekor has ${rekor_keys_count} signing keys (hybrid mode confirmed)"
+        fi
+
+        if ! grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem" 2>/dev/null; then
+            curl -s http://localhost:3000/api/v1/log/publicKey > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+        fi
+
+        # Build rekor args (include both keys if available)
+        local rekor_args="--rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem,start-time=2026-01-01T00:00:00Z"
+        if [[ -f "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" ]] && \
+           grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" 2>/dev/null; then
+            rekor_args="${rekor_args} --rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem,start-time=2026-01-01T00:00:00Z"
+        fi
+
+        # CT log public key (generated by generate_keys, mounted into ctfe_init)
+        local ctfe_pub="${KEYS_DIR}/ctfe-pub.pem"
+
+        # Include ML-DSA alt public key if available (for hybrid cert verification)
+        local fulcio_spec="url=http://localhost:5555,certificate-chain=${TEST_ARTIFACTS_DIR}/root.pem"
+        if [[ -f "${KEYS_DIR}/ca-mldsa-pub.pem" ]]; then
+            fulcio_spec="${fulcio_spec},alt-public-key=${KEYS_DIR}/ca-mldsa-pub.pem"
+            log_info "Including CA ML-DSA alt public key in trusted root"
+        fi
+
+        # shellcheck disable=SC2086
+        "${COSIGN_BINARY}" trusted-root create \
+            --fulcio="${fulcio_spec}" \
+            ${rekor_args} \
+            --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
+            --mtc="url=http://localhost:5555,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+            --out="${TEST_ARTIFACTS_DIR}/trusted-root.json"
+
+        "${COSIGN_BINARY}" signing-config create \
+            --fulcio="url=http://localhost:5555,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+            --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+            --rekor-config=ANY \
+            --out="${TEST_ARTIFACTS_DIR}/signing-config.json"
     fi
-    if [[ "${rekor_keys_count}" -ge 2 ]]; then
-        echo "${rekor_keys_json}" | jq -r '.[1]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem"
-        log_info "Rekor has ${rekor_keys_count} signing keys (hybrid mode confirmed)"
-    fi
-
-    if ! grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem" 2>/dev/null; then
-        curl -s http://localhost:3000/api/v1/log/publicKey > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
-    fi
-
-    # Build rekor args (include both keys if available)
-    local rekor_args="--rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem,start-time=2026-01-01T00:00:00Z"
-    if [[ -f "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" ]] && \
-       grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" 2>/dev/null; then
-        rekor_args="${rekor_args} --rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem,start-time=2026-01-01T00:00:00Z"
-    fi
-
-    # CT log public key (generated by generate_keys, mounted into ctfe_init)
-    local ctfe_pub="${KEYS_DIR}/ctfe-pub.pem"
-
-    # Include ML-DSA alt public key if available (for hybrid cert verification)
-    local fulcio_spec="url=http://localhost:5555,certificate-chain=${TEST_ARTIFACTS_DIR}/root.pem"
-    if [[ -f "${KEYS_DIR}/ca-mldsa-pub.pem" ]]; then
-        fulcio_spec="${fulcio_spec},alt-public-key=${KEYS_DIR}/ca-mldsa-pub.pem"
-        log_info "Including CA ML-DSA alt public key in trusted root"
-    fi
-
-    # shellcheck disable=SC2086
-    "${COSIGN_BINARY}" trusted-root create \
-        --fulcio="${fulcio_spec}" \
-        ${rekor_args} \
-        --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
-        --mtc="url=http://localhost:5555,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
-        --out="${TEST_ARTIFACTS_DIR}/trusted-root.json"
-
-    "${COSIGN_BINARY}" signing-config create \
-        --fulcio="url=http://localhost:5555,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
-        --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
-        --rekor-config=ANY \
-        --out="${TEST_ARTIFACTS_DIR}/signing-config.json"
 
     log_info "Trust configuration written to test-artifacts/"
 }
@@ -282,7 +374,11 @@ create_trust_config() {
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 main() {
-    log_info "=== E2E Test Environment Setup ==="
+    if [[ "${MODE}" == "tiles" ]]; then
+        log_info "=== E2E Test Environment Setup (Rekor v2 Tiles) ==="
+    else
+        log_info "=== E2E Test Environment Setup (Rekor v1) ==="
+    fi
 
     check_prereqs
     generate_keys
@@ -290,12 +386,20 @@ main() {
     create_trust_config
 
     log_info "=== Setup complete ==="
-    log_info "Run individual tests:"
-    log_info "  ./test-tlog.sh"
-    log_info "  ./test-hybrid.sh"
-    log_info "  ./test-mtc.sh"
-    log_info "Or run all: ./run-all-tests.sh"
-    log_info "Teardown: ./teardown-env.sh"
+
+    if [[ "${MODE}" == "tiles" ]]; then
+        log_info "Run test:"
+        log_info "  ./test-tiles.sh"
+        log_info "Teardown:"
+        log_info "  ./teardown-env.sh tiles"
+    else
+        log_info "Run individual tests:"
+        log_info "  ./test-tlog.sh"
+        log_info "  ./test-hybrid.sh"
+        log_info "  ./test-mtc.sh"
+        log_info "Or run all: ./run-all-tests.sh"
+        log_info "Teardown: ./teardown-env.sh"
+    fi
 }
 
 main "$@"

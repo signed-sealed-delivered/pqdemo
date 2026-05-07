@@ -120,8 +120,8 @@ services:
       - "3000:3000"
     volumes:
       - rekor-attestations:/var/run/attestations
-      - ./keys:/etc/rekor-keys:ro
-      - ./config/rekor-signers.yaml:/etc/rekor/signers.yaml:ro
+      - ./keys:/etc/rekor-keys:ro,z
+      - ./config/rekor-signers.yaml:/etc/rekor/signers.yaml:ro,z
     depends_on:
       trillian-log-server:
         condition: service_started
@@ -163,9 +163,9 @@ services:
       - "5555:5555"
       - "5554:5554"
     volumes:
-      - ./config.yaml:/etc/fulcio-config/config.yaml:ro
-      - ./keys:/etc/keys:ro
-      - ../fulcio/config/tls:/config/tls:ro
+      - ./config.yaml:/etc/fulcio-config/config.yaml:ro,z
+      - ./keys:/etc/keys:ro,z
+      - ../fulcio/config/tls:/config/tls:ro,z
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5555/healthz"]
       interval: 10s
@@ -193,8 +193,8 @@ services:
         condition: service_healthy
     volumes:
       - ctfeConfig:/etc/config/:rw
-      - ./keys/ctfe-ecdsa.pem:/root/ctfe/privkey.pem:ro
-      - ./keys/ctfe-pub.pem:/root/ctfe/pubkey.pem:ro
+      - ./keys/ctfe-ecdsa.pem:/root/ctfe/privkey.pem:ro,z
+      - ./keys/ctfe-pub.pem:/root/ctfe/pubkey.pem:ro,z
 
   # CT log server
   ct_server:
@@ -202,8 +202,8 @@ services:
       context: ..
       dockerfile: fulcio/Dockerfile.ct_server
     volumes:
-      - ctfeConfig:/etc/config/:ro
-      - ../fulcio/config/tls:/config/tls:ro
+      - ctfeConfig:/etc/config/:ro,z
+      - ../fulcio/config/tls:/config/tls:ro,z
     command: [
       "--log_config", "/etc/config/ct_server.cfg",
       "--log_rpc_server", "trillian-log-server:8096",

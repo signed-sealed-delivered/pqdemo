@@ -23,11 +23,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/common.sh"
 
+# Mode: v1 (default) or tiles
+MODE="${1:-v1}"
+
 log_info "=== E2E Test Environment Teardown ==="
 
 cd "${SCRIPT_DIR}"
-${DOCKER_COMPOSE} -p pqdemo down -v
-log_info "Stack stopped and volumes removed"
+
+if [[ "${MODE}" == "tiles" ]]; then
+    ${DOCKER_COMPOSE} -f docker-compose-tiles.yml -p pqdemo-tiles down -v
+    log_info "Tiles stack stopped and volumes removed"
+else
+    ${DOCKER_COMPOSE} -p pqdemo down -v
+    log_info "Stack stopped and volumes removed"
+fi
 
 if [[ "${SKIP_ARTIFACT_CLEANUP:-0}" == "1" ]]; then
     log_warn "SKIP_ARTIFACT_CLEANUP=1 — test-artifacts/ preserved"
