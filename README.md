@@ -140,10 +140,15 @@ pqdemo/
 
 ### Why Key-Based Signing for Tiles?
 
-Rekor v2 bundles don't populate the `integratedTime` field that cosign's OIDC
-verification flow expects. Instead, the timestamp is embedded in the checkpoint.
-The test uses key-based signing as a workaround until cosign adds support for
-extracting integrated time from checkpoints.
+Rekor v2 bundles contain checkpoints (inclusion proofs) but no SignedEntryTimestamps
+(inclusion promises). Sigstore-go's OIDC verification requires timestamps extracted
+from SETs, not checkpoints alone. From the verification code:
+
+```go
+// DO NOT use timestamp with only an inclusion proof, because it is not signed metadata
+```
+
+The test uses key-based signing as a workaround since it doesn't require timestamp verification.
 
 ### Why Merge Trust Configs?
 
