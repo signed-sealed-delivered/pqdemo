@@ -15,10 +15,9 @@
 # limitations under the License.
 
 # MTC container signing test
-# Signs localhost:5050/test-image (by digest) with --fulcio-use-mtc, then issues
-# four additional concurrent signing requests to trigger a batch flush (threshold=5).
-# Inspects the bundle for dual (ECDSA + ML-DSA) subtree signatures and the
-# Rekor entry for hybrid SETs.
+# Signs with --fulcio-use-mtc, then issues additional concurrent signing requests
+# to trigger a batch flush. Inspects the bundle for dual (ECDSA + ML-DSA)
+# subtree signatures and the transparency log proof.
 
 set -euo pipefail
 
@@ -37,21 +36,23 @@ inspect_bundle_subtree_sigs() {
     local bundle="$1"
     log_info "Inspecting bundle for hybrid subtree signatures: $(basename "${bundle}")"
 
+    local batch_proof='.verificationMaterial.rhmtcCertificate.mtcProof.batchProof'
+
     local sig_count
-    sig_count=$(jq -r '.verificationMaterial.mtcCertificate.mtcProof.subtreeSignatures | length' \
+    sig_count=$(jq -r "${batch_proof}.subtreeSignatures | length" \
         "${bundle}" 2>/dev/null || echo "0")
 
     if [[ "${sig_count}" -ge 2 ]]; then
         log_info "  Found ${sig_count} subtree signatures (hybrid Fulcio MTC confirmed)"
-        jq -r '.verificationMaterial.mtcCertificate.mtcProof.subtreeSignatures[] |
-            "  Algorithm: \(.algorithm // "unknown"), KeyHint: \(.keyHint // "none")"' \
+        jq -r "${batch_proof}.subtreeSignatures[] |
+            \"  Algorithm: \(.algorithm // \"unknown\"), KeyHint: \(.keyHint // \"none\")\"" \
             "${bundle}" 2>/dev/null || true
 
         local has_ecdsa has_mldsa
-        has_ecdsa=$(jq -r '[.verificationMaterial.mtcCertificate.mtcProof.subtreeSignatures[] |
-            select(.algorithm | test("ECDSA"; "i"))] | length' "${bundle}" 2>/dev/null || echo "0")
-        has_mldsa=$(jq -r '[.verificationMaterial.mtcCertificate.mtcProof.subtreeSignatures[] |
-            select(.algorithm | test("ML.DSA|MLDSA"; "i"))] | length' "${bundle}" 2>/dev/null || echo "0")
+        has_ecdsa=$(jq -r "[${batch_proof}.subtreeSignatures[] |
+            select(.algorithm | test(\"ECDSA\"; \"i\"))] | length" "${bundle}" 2>/dev/null || echo "0")
+        has_mldsa=$(jq -r "[${batch_proof}.subtreeSignatures[] |
+            select(.algorithm | test(\"ML.DSA|MLDSA\"; \"i\"))] | length" "${bundle}" 2>/dev/null || echo "0")
 
         if [[ "${has_ecdsa}" -ge 1 ]] && [[ "${has_mldsa}" -ge 1 ]]; then
             log_info "  Verified: both classical (ECDSA) and PQ (ML-DSA) subtree signatures present"
@@ -66,30 +67,69 @@ inspect_bundle_subtree_sigs() {
         log_error "  Could not parse subtree signatures from bundle"
         exit 1
     fi
-}
 
-inspect_bundle_rekor_sets() {
-    local bundle="$1"
-    log_info "Inspecting Rekor SETs in bundle: $(basename "${bundle}")"
-
-    local primary_set
-    primary_set=$(jq -r '.verificationMaterial.mtcCertificate.mtcProof.inclusionPromise.signedEntryTimestamp // empty' \
+    # Verify certificate inclusion proof exists in batch proof.
+    # leafIndex may be absent when it is 0 (proto3 omits zero-value fields in JSON).
+    local cert_proof_type
+    cert_proof_type=$(jq -r "${batch_proof}.certificateInclusionProof | type" \
         "${bundle}" 2>/dev/null)
-    if [[ -n "${primary_set}" ]]; then
-        local set_len
-        set_len=$(echo -n "${primary_set}" | base64 -d 2>/dev/null | wc -c || echo "0")
-        log_info "  Primary SET present (${set_len} bytes)"
-    fi
-
-    local additional_sets
-    additional_sets=$(jq -r '(.verificationMaterial.mtcCertificate.mtcProof.inclusionPromise.additionalSignedEntryTimestamps // []) | length' \
-        "${bundle}" 2>/dev/null || echo "0")
-    if [[ "${additional_sets}" -ge 1 ]]; then
-        log_info "  Additional SETs: ${additional_sets} (hybrid Rekor confirmed)"
-    else
-        log_error "  No additional SETs found in bundle"
+    if [[ "${cert_proof_type}" != "object" ]]; then
+        log_error "  Certificate inclusion proof missing from batch proof"
         exit 1
     fi
+    local leaf_index
+    leaf_index=$(jq -r "${batch_proof}.certificateInclusionProof.leafIndex // 0" \
+        "${bundle}" 2>/dev/null)
+    log_info "  Certificate inclusion proof present (leafIndex=${leaf_index})"
+}
+
+inspect_bundle_rekor_proof() {
+    local bundle="$1"
+    log_info "Inspecting transparency log proof in bundle: $(basename "${bundle}")"
+
+    local log_proof='.verificationMaterial.rhmtcCertificate.mtcProof.logProof'
+
+    # Verify log_index is present
+    local log_index
+    log_index=$(jq -r "${log_proof}.logIndex // \"0\"" "${bundle}" 2>/dev/null)
+    log_info "  logIndex=${log_index}"
+
+    # Verify logId (SHA-256 of Rekor v1 primary signer key)
+    local log_id
+    log_id=$(jq -r "${log_proof}.logId // empty" "${bundle}" 2>/dev/null)
+    if [[ -z "${log_id}" ]]; then
+        log_error "  logProof.logId missing"
+        exit 1
+    fi
+    log_info "  logId present"
+
+    # Verify leafHash (RFC 6962: SHA-256(0x00 || batch_bytes))
+    local leaf_hash
+    leaf_hash=$(jq -r "${log_proof}.leafHash // empty" "${bundle}" 2>/dev/null)
+    if [[ -z "${leaf_hash}" ]]; then
+        log_error "  logProof.leafHash missing"
+        exit 1
+    fi
+    log_info "  leafHash present"
+
+    # Verify rootHash from the signed checkpoint
+    local root_hash
+    root_hash=$(jq -r "${log_proof}.rootHash // empty" "${bundle}" 2>/dev/null)
+    if [[ -z "${root_hash}" ]]; then
+        log_error "  logProof.rootHash missing"
+        exit 1
+    fi
+    log_info "  rootHash present"
+
+    # Verify checkpoint present
+    local has_checkpoint
+    has_checkpoint=$(jq -r "if ${log_proof}.checkpoint then \"yes\" else \"no\" end" \
+        "${bundle}" 2>/dev/null || echo "no")
+    if [[ "${has_checkpoint}" != "yes" ]]; then
+        log_error "  checkpoint missing from log proof"
+        exit 1
+    fi
+    log_info "  checkpoint present (Rekor v1 transparency log)"
 }
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -132,7 +172,7 @@ main() {
     # Inspect bundle for hybrid Fulcio subtree sigs and hybrid Rekor SETs
     if [[ -f "${OUT_DIR}/mtc.bundle" ]]; then
         inspect_bundle_subtree_sigs "${OUT_DIR}/mtc.bundle"
-        inspect_bundle_rekor_sets "${OUT_DIR}/mtc.bundle"
+        inspect_bundle_rekor_proof "${OUT_DIR}/mtc.bundle"
     else
         log_error "Primary bundle not found"
         exit 1

@@ -34,7 +34,7 @@ GITHUB_ORG="signed-sealed-delivered"
 
 REQUIRED_REPOS=(cosign rekor fulcio protobuf-specs sigstore sigstore-go)
 
-REQUIRED_BRANCH="securitycon"
+REQUIRED_BRANCH="communityday"
 
 check_prereqs() {
     log_info "Checking prerequisites..."
@@ -115,10 +115,10 @@ gen_ecdsa_key() {
 gen_mldsa_key() {
     local path="$1" label="$2"
     if [[ ! -f "${path}" ]]; then
-        if openssl genpkey -algorithm ML-DSA-65 -out "${path}" 2>/dev/null; then
+        if openssl genpkey -algorithm ML-DSA-87 -out "${path}" 2>/dev/null; then
             log_info "Generated ${label}"
         else
-            log_warn "Could not generate ML-DSA-65 key (requires OpenSSL 3.5+)"
+            log_warn "Could not generate ML-DSA-87 key (requires OpenSSL 3.5+)"
             return 1
         fi
     else
@@ -147,7 +147,7 @@ generate_keys() {
         log_info "Using existing Fulcio CA certificate"
     fi
 
-    # --- Fulcio alt key (ML-DSA-65) for hybrid X.509 certs ---
+    # --- Fulcio alt key (ML-DSA-87) for hybrid X.509 certs ---
     if ! gen_mldsa_key "${KEYS_DIR}/ca-mldsa.pem" "Fulcio CA ML-DSA key"; then
         log_warn "Hybrid certificate mode will not be available"
         touch "${KEYS_DIR}/.no-pq-keys"
@@ -267,7 +267,7 @@ create_trust_config() {
         --fulcio="${fulcio_spec}" \
         ${rekor_args} \
         --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
-        --mtc="url=http://localhost:5555,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --rhmtc="url=http://localhost:5555,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
         --out="${TEST_ARTIFACTS_DIR}/trusted-root.json"
 
     "${COSIGN_BINARY}" signing-config create \

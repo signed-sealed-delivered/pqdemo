@@ -154,7 +154,8 @@ services:
       "--ct-log-url=https://ct_server:6962/test",
       "--ct-log.tls-ca-cert=/config/tls/ca.crt",
       "--mtc-batching-enabled=true",
-      "--rekor-url=http://rekor-server:3000",
+      "--mtc-monitoring-url=http://rekor-server:3000",
+      "--mtc-commitment-url=http://rekor-server:3000",
       "--mtc-batch-interval=5s",
       "--mtc-batch-size-threshold=50",
     ]
