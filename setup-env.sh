@@ -34,7 +34,7 @@ GITHUB_ORG="signed-sealed-delivered"
 
 REQUIRED_REPOS=(cosign rekor fulcio protobuf-specs sigstore sigstore-go)
 
-REQUIRED_BRANCH="communityday"
+REQUIRED_BRANCH="rhprod"
 
 check_prereqs() {
     log_info "Checking prerequisites..."
@@ -147,28 +147,12 @@ generate_keys() {
         log_info "Using existing Fulcio CA certificate"
     fi
 
-    # --- Fulcio alt key (ML-DSA-87) for hybrid X.509 certs ---
-    if ! gen_mldsa_key "${KEYS_DIR}/ca-mldsa.pem" "Fulcio CA ML-DSA key"; then
-        log_warn "Hybrid certificate mode will not be available"
-        touch "${KEYS_DIR}/.no-pq-keys"
-    fi
-    # Extract ML-DSA public key (needed for trusted root)
-    if [[ -f "${KEYS_DIR}/ca-mldsa.pem" && ! -f "${KEYS_DIR}/ca-mldsa-pub.pem" ]]; then
-        openssl pkey -in "${KEYS_DIR}/ca-mldsa.pem" \
-            -pubout -out "${KEYS_DIR}/ca-mldsa-pub.pem" 2>/dev/null
-        log_info "Extracted CA ML-DSA public key"
-    fi
-
-    gen_ecdsa_key "${KEYS_DIR}/mtc-ecdsa.pem"   "MTC subtree ECDSA key"  "P-256"
-    gen_mldsa_key "${KEYS_DIR}/mtc-mldsa.pem"   "MTC subtree ML-DSA key"   || log_warn "MTC hybrid subtree signatures will not be available"
     gen_ecdsa_key "${KEYS_DIR}/rekor-ecdsa.pem" "Rekor ECDSA key"        "P-256"
-    gen_mldsa_key "${KEYS_DIR}/rekor-mldsa.pem" "Rekor ML-DSA key"         || log_warn "Rekor hybrid SETs will not be available"
+    gen_mldsa_key "${KEYS_DIR}/rekor-mldsa.pem" "Rekor ML-DSA key"         || log_warn "Rekor multi-signer SETs will not be available"
 
-    # --- CT log ECDSA key (legacy-encrypted SEC1 PEM, for ctfe_init / ct_server) ---
-    # The ct_server uses the trillian pemfile loader which expects the traditional
-    # OpenSSL SEC1 format with DEK-Info header, not PKCS#8 encrypted PEM.
+    # --- CT log ECDSA key (legacy-encrypted SEC1 PEM for trillian ct_server) ---
     if [[ ! -f "${KEYS_DIR}/ctfe-ecdsa.pem" ]]; then
-        openssl ecparam -genkey -name prime256v1 -noout | \
+        openssl ecparam -genkey -name prime256v1 -noout 2>/dev/null | \
             openssl ec -aes256 -passout pass:foobar \
             -out "${KEYS_DIR}/ctfe-ecdsa.pem" 2>/dev/null
         openssl ec -in "${KEYS_DIR}/ctfe-ecdsa.pem" -passin pass:foobar \
@@ -178,15 +162,38 @@ generate_keys() {
         log_info "Using existing CT log ECDSA key"
     fi
 
+    # --- TLS certs for CT log server (self-signed, local CA) ---
+    local tls_dir="${KEYS_DIR}/tls"
+    mkdir -p "${tls_dir}"
+    if [[ ! -f "${tls_dir}/tls.key" ]]; then
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
+            -out "${tls_dir}/ca.key" 2>/dev/null
+        openssl req -new -x509 -key "${tls_dir}/ca.key" \
+            -out "${tls_dir}/ca.crt" -days 3650 \
+            -subj "/CN=My CA" \
+            -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
+            -out "${tls_dir}/tls.key" 2>/dev/null
+        openssl req -new -key "${tls_dir}/tls.key" \
+            -out "${tls_dir}/tls.csr" \
+            -subj "/CN=*/OU=Server/emailAddress=tls@gmail.com" 2>/dev/null
+        openssl x509 -req -in "${tls_dir}/tls.csr" \
+            -CA "${tls_dir}/ca.crt" -CAkey "${tls_dir}/ca.key" \
+            -CAcreateserial -out "${tls_dir}/tls.crt" -days 3650 \
+            -extfile <(printf "subjectAltName=DNS:*,DNS:ct_server,IP:0.0.0.0") 2>/dev/null
+        rm -f "${tls_dir}/tls.csr" "${tls_dir}/ca.key" "${tls_dir}/ca.srl"
+        log_info "Generated CT log TLS certificates"
+    else
+        log_info "Using existing CT log TLS certificates"
+    fi
+
     log_info "=== Key summary ==="
     log_info "  Fulcio CA ECDSA:   keys/ca-ecdsa.pem"
     log_info "  Fulcio CA cert:    keys/ca-cert.pem"
-    log_info "  Fulcio CA ML-DSA:  keys/ca-mldsa.pem $([ -f "${KEYS_DIR}/ca-mldsa.pem" ] || echo '(MISSING)')"
-    log_info "  MTC ECDSA:         keys/mtc-ecdsa.pem"
-    log_info "  MTC ML-DSA:        keys/mtc-mldsa.pem $([ -f "${KEYS_DIR}/mtc-mldsa.pem" ] || echo '(MISSING)')"
     log_info "  Rekor ECDSA:       keys/rekor-ecdsa.pem"
     log_info "  Rekor ML-DSA:      keys/rekor-mldsa.pem $([ -f "${KEYS_DIR}/rekor-mldsa.pem" ] || echo '(MISSING)')"
     log_info "  CT log ECDSA:      keys/ctfe-ecdsa.pem (keys/ctfe-pub.pem)"
+    log_info "  CT log TLS:        keys/tls/ca.crt, keys/tls/tls.crt"
 }
 
 # ── Stack startup ────────────────────────────────────────────────────────────
@@ -238,7 +245,7 @@ create_trust_config() {
     fi
     if [[ "${rekor_keys_count}" -ge 2 ]]; then
         echo "${rekor_keys_json}" | jq -r '.[1]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem"
-        log_info "Rekor has ${rekor_keys_count} signing keys (hybrid mode confirmed)"
+        log_info "Rekor has ${rekor_keys_count} signing keys (multi-signer mode confirmed)"
     fi
 
     if ! grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem" 2>/dev/null; then
@@ -255,19 +262,13 @@ create_trust_config() {
     # CT log public key (generated by generate_keys, mounted into ctfe_init)
     local ctfe_pub="${KEYS_DIR}/ctfe-pub.pem"
 
-    # Include ML-DSA alt public key if available (for hybrid cert verification)
     local fulcio_spec="url=http://localhost:5555,certificate-chain=${TEST_ARTIFACTS_DIR}/root.pem"
-    if [[ -f "${KEYS_DIR}/ca-mldsa-pub.pem" ]]; then
-        fulcio_spec="${fulcio_spec},alt-public-key=${KEYS_DIR}/ca-mldsa-pub.pem"
-        log_info "Including CA ML-DSA alt public key in trusted root"
-    fi
 
     # shellcheck disable=SC2086
     "${COSIGN_BINARY}" trusted-root create \
         --fulcio="${fulcio_spec}" \
         ${rekor_args} \
         --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
-        --rhmtc="url=http://localhost:5555,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
         --out="${TEST_ARTIFACTS_DIR}/trusted-root.json"
 
     "${COSIGN_BINARY}" signing-config create \

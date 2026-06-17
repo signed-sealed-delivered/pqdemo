@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Rekor hybrid signing configuration
+# Rekor multi-signer configuration
 # Rekor signs log entries with both classical (ECDSA) and post-quantum (ML-DSA-65)
 # signatures, ensuring additional SETs are always included in responses.
 signers:

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # E2E Test Docker Compose
-# Single stack serving tlog, hybrid, and MTC container signing modes.
+# Single stack serving tlog and multi-signer Rekor.
 # Build context is the sigstore-projects/ root (one level up).
 
 name: pqdemo
@@ -22,14 +22,14 @@ name: pqdemo
 services:
   # Dex OIDC provider
   dex-idp:
-    build:
-      context: ..
-      dockerfile: fulcio/Dockerfile.dex-idp
+    image: dexidp/dex:v2.44.0@sha256:5d0656fce7d453c0e3b2706abf40c0d0ce5b371fb0b73b3cf714d05f35fa5f86
     user: root
     command: ["dex", "serve", "/etc/config/docker-compose-config.yaml"]
     restart: always
     ports:
       - "8888:8888"
+    volumes:
+      - ./config/dex.yaml:/etc/config/docker-compose-config.yaml:ro,Z
     healthcheck:
       test: ["CMD", "wget", "-O", "/dev/null", "http://localhost:8888/auth/healthz"]
       interval: 10s
@@ -99,7 +99,7 @@ services:
       retries: 3
       start_period: 5s
 
-  # Rekor with hybrid ECDSA + ML-DSA signers
+  # Rekor with multi-signer ECDSA + ML-DSA signers
   rekor-server:
     build:
       context: ..
@@ -128,17 +128,11 @@ services:
       redis:
         condition: service_healthy
 
-  # Fulcio: fileca with hybrid alt key + MTC batching
-  # Serves all three modes:
-  #   tlog   - default X.509 certificate
-  #   hybrid - X-Fulcio-Mode: hybrid → hybrid X.509 (OIDs 2.5.29.72/73/74)
-  #   mtc    - X-Fulcio-Mode: mtc    → MTC batch certificate
+  # Fulcio: single ECDSA key (dual-key and MTC are Phase 4/5, not yet implemented)
   fulcio-server:
     build:
       context: ..
       dockerfile: fulcio/Dockerfile
-      args:
-        GO_BUILD_TAGS: "pq_circl"
     command: [
       "fulcio-server",
       "serve",
@@ -149,15 +143,8 @@ services:
       "--fileca-cert=/etc/keys/ca-cert.pem",
       "--fileca-key=/etc/keys/ca-ecdsa.pem",
       "--fileca-key-passwd=",
-      "--fileca-alt-key=/etc/keys/ca-mldsa.pem",
-      "--fileca-alt-algorithm=ml-dsa-65",
       "--ct-log-url=https://ct_server:6962/test",
       "--ct-log.tls-ca-cert=/config/tls/ca.crt",
-      "--mtc-batching-enabled=true",
-      "--mtc-monitoring-url=http://rekor-server:3000",
-      "--mtc-commitment-url=http://rekor-server:3000",
-      "--mtc-batch-interval=5s",
-      "--mtc-batch-size-threshold=50",
     ]
     restart: always
     ports:
@@ -166,7 +153,7 @@ services:
     volumes:
       - ./config.yaml:/etc/fulcio-config/config.yaml:ro,Z
       - ./keys:/etc/keys:ro,Z
-      - ../fulcio/config/tls:/config/tls:ro,Z
+      - ./keys/tls:/config/tls:ro,Z
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5555/healthz"]
       interval: 10s
@@ -186,7 +173,7 @@ services:
   ctfe_init:
     build:
       context: ..
-      dockerfile: fulcio/Dockerfile.ctfe_init
+      dockerfile: pqdemo/Dockerfile.ctfe_init
     depends_on:
       trillian-log-server:
         condition: service_started
@@ -199,12 +186,11 @@ services:
 
   # CT log server
   ct_server:
-    build:
-      context: ..
-      dockerfile: fulcio/Dockerfile.ct_server
+    image: ghcr.io/sigstore/scaffolding/ct_server:v0.7.29@sha256:10036a9ae81dd0ab237716d7cea7d5be5ddc082634345850af92d1bd7528f6a5
+    user: root
     volumes:
       - ctfeConfig:/etc/config/:ro,Z
-      - ../fulcio/config/tls:/config/tls:ro,Z
+      - ./keys/tls:/config/tls:ro,Z
     command: [
       "--log_config", "/etc/config/ct_server.cfg",
       "--log_rpc_server", "trillian-log-server:8096",
@@ -234,4 +220,3 @@ volumes:
   ctfeConfig: {}
   mysql: {}
   rekor-attestations: {}
-
