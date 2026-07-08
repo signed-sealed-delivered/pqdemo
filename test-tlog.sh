@@ -30,7 +30,6 @@ source "${SCRIPT_DIR}/common.sh"
 
 TEST_ARTIFACTS_DIR="${SCRIPT_DIR}/test-artifacts"
 OUT_DIR="${TEST_ARTIFACTS_DIR}/tlog"
-COSIGN_BINARY="${COSIGN_BINARY:-$(cd "${SCRIPT_DIR}/../cosign" && pwd)/cosign}"
 ARTIFACT="${OUT_DIR}/artifact.txt"
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -84,6 +83,13 @@ main() {
     # all signers the client supports must have valid checkpoint signatures.
     cosign_verify "${ARTIFACT}" --bundle="${OUT_DIR}/tlog.bundle" \
         2>&1 | tee "${OUT_DIR}/verify.log"
+
+    log_info "Classical-only verification check..."
+    # cosign built without -tags pq_circl sees additionalSignedEntryTimestamps
+    # but has no verifier registered for ML-DSA.  It will skip SETs with unrecognised
+    # algorithms and verifies using the primary ECDSA SET alone.
+    cosign_verify_classical "${ARTIFACT}" --bundle="${OUT_DIR}/tlog.bundle" \
+        2>&1 | tee "${OUT_DIR}/verify-classical.log"
 
     # ── Rekor key count check ─────────────────────────────────────────────────
 

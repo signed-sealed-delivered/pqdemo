@@ -26,15 +26,13 @@ source "${SCRIPT_DIR}/common.sh"
 
 KEYS_DIR="${SCRIPT_DIR}/keys"
 TEST_ARTIFACTS_DIR="${SCRIPT_DIR}/test-artifacts"
-COSIGN_BINARY="${COSIGN_BINARY:-${ROOT_DIR}/cosign/cosign}"
-
 # ── Prereq check ────────────────────────────────────────────────────────────
 
 GITHUB_ORG="signed-sealed-delivered"
 
-REQUIRED_REPOS=(cosign rekor fulcio protobuf-specs sigstore sigstore-go)
+REQUIRED_REPOS=(cosign rekor fulcio protobuf-specs sigstore sigstore-go ctlog-tiles tessera)
 
-REQUIRED_BRANCH="rhprod"
+REQUIRED_BRANCH="full-x509"
 
 check_prereqs() {
     log_info "Checking prerequisites..."
@@ -84,13 +82,33 @@ check_prereqs() {
     fi
 
     if [[ ! -f "${COSIGN_BINARY}" ]]; then
-        log_warn "cosign binary not found at ${COSIGN_BINARY}"
-        read -r -p "  Build it now (make cosign-pq-circl in ${ROOT_DIR}/cosign)? [y/N] " answer
+        log_warn "cosign_pq binary not found at ${COSIGN_BINARY}"
+        read -r -p "  Build it now (make cosign cosign_pq in ${ROOT_DIR}/cosign)? [y/N] " answer
         if [[ "${answer,,}" == "y" ]]; then
-            make -C "${ROOT_DIR}/cosign" cosign-pq-circl \
-                || { log_error "Failed to build cosign"; missing+=("cosign"); }
+            make -C "${ROOT_DIR}/cosign" cosign cosign_pq \
+                || { log_error "Failed to build cosign"; missing+=("cosign_pq"); }
         else
-            missing+=("cosign (expected at ${COSIGN_BINARY})")
+            missing+=("cosign_pq (expected at ${COSIGN_BINARY})")
+        fi
+    fi
+    if [[ ! -f "${ROOT_DIR}/fulcio/gen-dual-key-ca" ]]; then
+        log_warn "gen-dual-key-ca binary not found at ${ROOT_DIR}/fulcio/gen-dual-key-ca"
+        read -r -p "  Build it now (make gen-dual-key-ca in ${ROOT_DIR}/fulcio)? [y/N] " answer
+        if [[ "${answer,,}" == "y" ]]; then
+            make -C "${ROOT_DIR}/fulcio" gen-dual-key-ca \
+                || { log_error "Failed to build gen-dual-key-ca"; missing+=("gen-dual-key-ca"); }
+        else
+            missing+=("gen-dual-key-ca (expected at ${ROOT_DIR}/fulcio/gen-dual-key-ca)")
+        fi
+    fi
+    if [[ ! -f "${ROOT_DIR}/ctlog-tiles/genkey" ]]; then
+        log_warn "ctlog-tiles/genkey binary not found"
+        read -r -p "  Build it now (make genkey in ${ROOT_DIR}/ctlog-tiles)? [y/N] " answer
+        if [[ "${answer,,}" == "y" ]]; then
+            make -C "${ROOT_DIR}/ctlog-tiles" genkey \
+                || { log_error "Failed to build ctlog-tiles/genkey"; missing+=("ctlog-tiles/genkey"); }
+        else
+            missing+=("ctlog-tiles/genkey (expected at ${ROOT_DIR}/ctlog-tiles/genkey)")
         fi
     fi
     if [[ ${#missing[@]} -gt 0 ]]; then
@@ -133,16 +151,22 @@ generate_keys() {
     log_info "OpenSSL version: $(openssl version | awk '{print $2}')"
 
     gen_ecdsa_key "${KEYS_DIR}/ca-ecdsa.pem"  "Fulcio CA ECDSA key"
+    gen_mldsa_key "${KEYS_DIR}/ca-mldsa.pem" "Fulcio CA ML-DSA key" || {
+        log_error "ML-DSA key generation failed; cannot create dual-key CA certificate"
+        exit 1
+    }
 
-    # --- Fulcio fileca self-signed CA certificate ---
+    # --- Fulcio fileca self-signed dual-key CA certificate ---
+    # The raw ML-DSA cosigner key is stored directly in SubjectAltPublicKeyInfo.
+    # The verifier reconstructs the MTCTrustAnchor from that key plus the log
+    # origin sourced from the trusted root (CertificateAuthority.uri), so no
+    # MTC-specific data is encoded into the certificate.
     if [[ ! -f "${KEYS_DIR}/ca-cert.pem" ]]; then
-        openssl req -new -x509 -key "${KEYS_DIR}/ca-ecdsa.pem" \
-            -out "${KEYS_DIR}/ca-cert.pem" \
-            -days 365 \
-            -subj "/CN=E2E Test CA/O=Sigstore/C=US" \
-            -addext "basicConstraints=critical,CA:TRUE" \
-            -addext "keyUsage=critical,keyCertSign,cRLSign"
-        log_info "Generated Fulcio CA certificate"
+        "${ROOT_DIR}/fulcio/gen-dual-key-ca" \
+            -primary-key="${KEYS_DIR}/ca-ecdsa.pem" \
+            -alt-key="${KEYS_DIR}/ca-mldsa.pem" \
+            -out="${KEYS_DIR}/ca-cert.pem"
+        log_info "Generated Fulcio dual-key CA certificate (raw alt key in SubjectAltPublicKeyInfo)"
     else
         log_info "Using existing Fulcio CA certificate"
     fi
@@ -150,50 +174,76 @@ generate_keys() {
     gen_ecdsa_key "${KEYS_DIR}/rekor-ecdsa.pem" "Rekor ECDSA key"        "P-256"
     gen_mldsa_key "${KEYS_DIR}/rekor-mldsa.pem" "Rekor ML-DSA key"         || log_warn "Rekor multi-signer SETs will not be available"
 
-    # --- CT log ECDSA key (legacy-encrypted SEC1 PEM for trillian ct_server) ---
-    if [[ ! -f "${KEYS_DIR}/ctfe-ecdsa.pem" ]]; then
-        openssl ecparam -genkey -name prime256v1 -noout 2>/dev/null | \
-            openssl ec -aes256 -passout pass:foobar \
-            -out "${KEYS_DIR}/ctfe-ecdsa.pem" 2>/dev/null
-        openssl ec -in "${KEYS_DIR}/ctfe-ecdsa.pem" -passin pass:foobar \
-            -pubout -out "${KEYS_DIR}/ctfe-pub.pem" 2>/dev/null
-        log_info "Generated CT log ECDSA key pair"
+    # --- CT log keys (note signer for tessera checkpoints + ECDSA for SCT/STH) ---
+    local ctlog_keys_dir="${KEYS_DIR}/ctlog"
+    mkdir -p "${ctlog_keys_dir}"
+    if [[ ! -f "${ctlog_keys_dir}/note.key" ]]; then
+        "${ROOT_DIR}/ctlog-tiles/genkey" \
+            --origin pqdemo-ctlog \
+            --out-dir "${ctlog_keys_dir}"
+        log_info "Generated CT log note + ECDSA keys"
     else
-        log_info "Using existing CT log ECDSA key"
+        log_info "Using existing CT log keys"
+    fi
+    gen_mldsa_key "${ctlog_keys_dir}/mldsa.pem" "CT log ML-DSA key" || log_warn "CT log ML-DSA SCTs will not be available"
+    if [[ -f "${ctlog_keys_dir}/mldsa.pem" ]] && [[ ! -f "${ctlog_keys_dir}/mldsa.pub.pem" ]]; then
+        openssl pkey -in "${ctlog_keys_dir}/mldsa.pem" -pubout -out "${ctlog_keys_dir}/mldsa.pub.pem" 2>/dev/null \
+            && log_info "Extracted CT log ML-DSA public key"
     fi
 
     # --- TLS certs for CT log server (self-signed, local CA) ---
-    local tls_dir="${KEYS_DIR}/tls"
+    local tls_dir="${ctlog_keys_dir}/tls"
     mkdir -p "${tls_dir}"
     if [[ ! -f "${tls_dir}/tls.key" ]]; then
         openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
             -out "${tls_dir}/ca.key" 2>/dev/null
         openssl req -new -x509 -key "${tls_dir}/ca.key" \
             -out "${tls_dir}/ca.crt" -days 3650 \
-            -subj "/CN=My CA" \
+            -subj "/CN=CT Log CA" \
             -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null
         openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
             -out "${tls_dir}/tls.key" 2>/dev/null
         openssl req -new -key "${tls_dir}/tls.key" \
             -out "${tls_dir}/tls.csr" \
-            -subj "/CN=*/OU=Server/emailAddress=tls@gmail.com" 2>/dev/null
+            -subj "/CN=ctlog-tiles" 2>/dev/null
         openssl x509 -req -in "${tls_dir}/tls.csr" \
             -CA "${tls_dir}/ca.crt" -CAkey "${tls_dir}/ca.key" \
             -CAcreateserial -out "${tls_dir}/tls.crt" -days 3650 \
-            -extfile <(printf "subjectAltName=DNS:*,DNS:ct_server,IP:0.0.0.0") 2>/dev/null
+            -extfile <(printf "subjectAltName=DNS:ctlog-tiles,DNS:ctlog-mtc,DNS:localhost,IP:127.0.0.1") 2>/dev/null
         rm -f "${tls_dir}/tls.csr" "${tls_dir}/ca.key" "${tls_dir}/ca.srl"
         log_info "Generated CT log TLS certificates"
     else
         log_info "Using existing CT log TLS certificates"
     fi
 
+    # --- CT log MTC (second CT log for MTC Fulcio instances, MTC batch signing with ML-DSA cosigner) ---
+    local ctlog_mtc_keys_dir="${KEYS_DIR}/ctlog-mtc"
+    mkdir -p "${ctlog_mtc_keys_dir}"
+    if [[ ! -f "${ctlog_mtc_keys_dir}/note.key" ]]; then
+        "${ROOT_DIR}/ctlog-tiles/genkey" \
+            --origin pqdemo-ctlog-mtc \
+            --out-dir "${ctlog_mtc_keys_dir}"
+        log_info "Generated CT log MTC note + ECDSA keys (primary SCT signing)"
+    else
+        log_info "Using existing CT log MTC keys"
+    fi
+    gen_mldsa_key "${ctlog_mtc_keys_dir}/mtc-cosigner.pem" "CT log MTC cosigner key"
+    if [[ ! -f "${ctlog_mtc_keys_dir}/mtc-cosigner.pub.pem" ]]; then
+        openssl pkey -in "${ctlog_mtc_keys_dir}/mtc-cosigner.pem" -pubout \
+            -out "${ctlog_mtc_keys_dir}/mtc-cosigner.pub.pem" 2>/dev/null \
+            && log_info "Extracted CT log MTC cosigner public key"
+    fi
+
     log_info "=== Key summary ==="
-    log_info "  Fulcio CA ECDSA:   keys/ca-ecdsa.pem"
-    log_info "  Fulcio CA cert:    keys/ca-cert.pem"
-    log_info "  Rekor ECDSA:       keys/rekor-ecdsa.pem"
-    log_info "  Rekor ML-DSA:      keys/rekor-mldsa.pem $([ -f "${KEYS_DIR}/rekor-mldsa.pem" ] || echo '(MISSING)')"
-    log_info "  CT log ECDSA:      keys/ctfe-ecdsa.pem (keys/ctfe-pub.pem)"
-    log_info "  CT log TLS:        keys/tls/ca.crt, keys/tls/tls.crt"
+    log_info "  Fulcio CA ECDSA:     keys/ca-ecdsa.pem"
+    log_info "  Fulcio CA ML-DSA:    keys/ca-mldsa.pem"
+    log_info "  Fulcio CA cert:      keys/ca-cert.pem (dual-key)"
+    log_info "  Rekor ECDSA:         keys/rekor-ecdsa.pem"
+    log_info "  Rekor ML-DSA:        keys/rekor-mldsa.pem $([ -f "${KEYS_DIR}/rekor-mldsa.pem" ] || echo '(MISSING)')"
+    log_info "  CT log note key:     keys/ctlog/note.key (keys/ctlog/note.pub)"
+    log_info "  CT log ECDSA:        keys/ctlog/ecdsa.pem (keys/ctlog/ecdsa.pub.pem)"
+    log_info "  CT log ML-DSA:       keys/ctlog/mldsa.pem (keys/ctlog/mldsa.pub.pem) $([ -f "${ctlog_keys_dir}/mldsa.pem" ] || echo '(MISSING)')"
+    log_info "  CT log TLS:          keys/ctlog/tls/ca.crt, keys/ctlog/tls/tls.crt"
 }
 
 # ── Stack startup ────────────────────────────────────────────────────────────
@@ -217,10 +267,14 @@ start_stack() {
     cd "${SCRIPT_DIR}"
     ${DOCKER_COMPOSE} -p pqdemo up -d --build
 
-    wait_for_service "Dex"        http://localhost:8888/auth/healthz         dex-idp
-    wait_for_service "Rekor"      http://localhost:3000/api/v1/log/publicKey rekor-server
-    wait_for_service "Fulcio"     http://localhost:5555/healthz              fulcio-server
-    wait_for_service "CT server"  https://localhost:6962/healthz             ct_server -k
+    wait_for_service "Dex"                  http://localhost:8888/auth/healthz         dex-idp
+    wait_for_service "Rekor".               http://localhost:3000/api/v1/log/publicKey rekor-server
+    wait_for_service "Fulcio"               http://localhost:5555/healthz              fulcio-server
+    wait_for_service "Fulcio (MTC-primary)" http://localhost:5560/healthz              fulcio-mtc-primary-server
+    wait_for_service "Fulcio (MTC-dual)"    http://localhost:5556/healthz              fulcio-mtc-dual-server
+    wait_for_service "Fulcio (MTC-alt)"     http://localhost:5558/healthz              fulcio-mtc-alt-server
+    wait_for_service "CT log"               https://localhost:6962/ct/v1/get-sth       ctlog-tiles -k
+    wait_for_service "CT log MTC"           https://localhost:6963/ct/v1/get-sth       ctlog-mtc -k
 
     log_info "All services are healthy"
 }
@@ -229,10 +283,11 @@ start_stack() {
 
 create_trust_config() {
     log_info "Creating trusted root and signing config..."
-    mkdir -p "${TEST_ARTIFACTS_DIR}"
+    local trust_dir="${TEST_ARTIFACTS_DIR}/trust"
+    mkdir -p "${trust_dir}"
 
     # Fulcio root certificate
-    curl -s http://localhost:5555/api/v1/rootCert > "${TEST_ARTIFACTS_DIR}/root.pem"
+    curl -s http://localhost:5555/api/v1/rootCert > "${trust_dir}/root.pem"
 
     # Rekor public keys
     local rekor_keys_json
@@ -241,43 +296,91 @@ create_trust_config() {
     rekor_keys_count=$(echo "${rekor_keys_json}" | jq 'length' 2>/dev/null || echo "0")
 
     if [[ "${rekor_keys_count}" -ge 1 ]]; then
-        echo "${rekor_keys_json}" | jq -r '.[0]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+        echo "${rekor_keys_json}" | jq -r '.[0]' > "${trust_dir}/rekor-pub-1.pem"
     fi
     if [[ "${rekor_keys_count}" -ge 2 ]]; then
-        echo "${rekor_keys_json}" | jq -r '.[1]' > "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem"
+        echo "${rekor_keys_json}" | jq -r '.[1]' > "${trust_dir}/rekor-pub-2.pem"
         log_info "Rekor has ${rekor_keys_count} signing keys (multi-signer mode confirmed)"
     fi
 
-    if ! grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem" 2>/dev/null; then
-        curl -s http://localhost:3000/api/v1/log/publicKey > "${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem"
+    if ! grep -q "BEGIN PUBLIC KEY" "${trust_dir}/rekor-pub-1.pem" 2>/dev/null; then
+        curl -s http://localhost:3000/api/v1/log/publicKey > "${trust_dir}/rekor-pub-1.pem"
     fi
 
-    # Build rekor args (include both keys if available)
-    local rekor_args="--rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-1.pem,start-time=2026-01-01T00:00:00Z"
-    if [[ -f "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" ]] && \
-       grep -q "BEGIN PUBLIC KEY" "${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem" 2>/dev/null; then
-        rekor_args="${rekor_args} --rekor=url=http://localhost:3000,public-key=${TEST_ARTIFACTS_DIR}/rekor-pub-2.pem,start-time=2026-01-01T00:00:00Z"
+    # Build rekor args — include both signing keys when available.
+    # The ECDSA key goes into tlogs (hard-fail on unknown by all clients); the
+    # ML-DSA key goes into extended_tlogs (old clients ignore it entirely).
+    local rekor_args="--rekor=url=http://localhost:3000,public-key=${trust_dir}/rekor-pub-1.pem,start-time=2026-01-01T00:00:00Z"
+    if [[ -f "${trust_dir}/rekor-pub-2.pem" ]] && \
+       grep -q "BEGIN PUBLIC KEY" "${trust_dir}/rekor-pub-2.pem" 2>/dev/null; then
+        rekor_args="${rekor_args} --extended-rekor=url=http://localhost:3000,public-key=${trust_dir}/rekor-pub-2.pem,start-time=2026-01-01T00:00:00Z"
     fi
 
-    # CT log public key (generated by generate_keys, mounted into ctfe_init)
-    local ctfe_pub="${KEYS_DIR}/ctfe-pub.pem"
+    # Fetch root certificates from all Fulcio instances.
+    curl -s http://localhost:5560/api/v1/rootCert > "${trust_dir}/root-mtc-primary.pem"
+    curl -s http://localhost:5556/api/v1/rootCert > "${trust_dir}/root-mtc-dual.pem"
+    curl -s http://localhost:5558/api/v1/rootCert > "${trust_dir}/root-mtc-alt.pem"
 
-    local fulcio_spec="url=http://localhost:5555,certificate-chain=${TEST_ARTIFACTS_DIR}/root.pem"
+    local ctlog_pub="${KEYS_DIR}/ctlog/ecdsa.pub.pem"
+    local ctlog_mldsa_pub="${KEYS_DIR}/ctlog/mldsa.pub.pem"
+    local ctlog_mtc_pub="${KEYS_DIR}/ctlog-mtc/ecdsa.pub.pem"
+
+    # Build ctfe args for the standard Fulcio (ctlog-tiles: ECDSA + ML-DSA).
+    local ctfe_args="--ctfe=url=https://localhost:6962,public-key=${ctlog_pub},start-time=2026-01-01T00:00:00Z"
+    if [[ -f "${ctlog_mldsa_pub}" ]]; then
+        ctfe_args="${ctfe_args} --ctfe=url=https://localhost:6962,public-key=${ctlog_mldsa_pub},start-time=2026-01-01T00:00:00Z"
+    fi
+
+    # Build ctfe args for MTC Fulcio instances (ctlog-mtc: ECDSA primary SCT key only).
+    local ctfe_mtc_args=""
+    if [[ -f "${ctlog_mtc_pub}" ]]; then
+        ctfe_mtc_args="--ctfe=url=https://localhost:6963,public-key=${ctlog_mtc_pub},start-time=2026-01-01T00:00:00Z"
+    fi
 
     # shellcheck disable=SC2086
     "${COSIGN_BINARY}" trusted-root create \
-        --fulcio="${fulcio_spec}" \
+        --fulcio="url=http://localhost:5555,certificate-chain=${trust_dir}/root.pem" \
+        --fulcio="url=https://pqdemo.example/mtc-primary,certificate-chain=${trust_dir}/root-mtc-primary.pem" \
+        --fulcio="url=https://pqdemo.example/mtc-dual,certificate-chain=${trust_dir}/root-mtc-dual.pem" \
+        --fulcio="url=https://pqdemo.example/mtc-alt,certificate-chain=${trust_dir}/root-mtc-alt.pem" \
         ${rekor_args} \
-        --ctfe="url=https://localhost:6962/test,public-key=${ctfe_pub},start-time=2026-01-01T00:00:00Z" \
-        --out="${TEST_ARTIFACTS_DIR}/trusted-root.json"
+        ${ctfe_args} \
+        --out="${trust_dir}/trusted-root.json"
+
+    # shellcheck disable=SC2086
+    "${COSIGN_BINARY}" trusted-root create \
+        --fulcio="url=https://pqdemo.example/mtc-primary,certificate-chain=${trust_dir}/root-mtc-primary.pem" \
+        --fulcio="url=https://pqdemo.example/mtc-dual,certificate-chain=${trust_dir}/root-mtc-dual.pem" \
+        --fulcio="url=https://pqdemo.example/mtc-alt,certificate-chain=${trust_dir}/root-mtc-alt.pem" \
+        ${rekor_args} \
+        ${ctfe_mtc_args} \
+        --out="${trust_dir}/trusted-root-mtc.json"
 
     "${COSIGN_BINARY}" signing-config create \
         --fulcio="url=http://localhost:5555,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
         --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
         --rekor-config=ANY \
-        --out="${TEST_ARTIFACTS_DIR}/signing-config.json"
+        --out="${trust_dir}/signing-config.json"
 
-    log_info "Trust configuration written to test-artifacts/"
+    "${COSIGN_BINARY}" signing-config create \
+        --fulcio="url=http://localhost:5560,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo-mtc-primary" \
+        --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --rekor-config=ANY \
+        --out="${trust_dir}/signing-config-mtc-primary.json"
+
+    "${COSIGN_BINARY}" signing-config create \
+        --fulcio="url=http://localhost:5556,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo-mtc-dual" \
+        --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --rekor-config=ANY \
+        --out="${trust_dir}/signing-config-mtc-dual.json"
+
+    "${COSIGN_BINARY}" signing-config create \
+        --fulcio="url=http://localhost:5558,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo-mtc-alt" \
+        --rekor="url=http://localhost:3000,api-version=1,start-time=2026-01-01T00:00:00Z,operator=pqdemo" \
+        --rekor-config=ANY \
+        --out="${trust_dir}/signing-config-mtc-alt.json"
+
+    log_info "Trust configuration written to test-artifacts/trust/"
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -293,8 +396,10 @@ main() {
     log_info "=== Setup complete ==="
     log_info "Run individual tests:"
     log_info "  ./test-tlog.sh"
-    log_info "  ./test-hybrid.sh"
-    log_info "  ./test-mtc.sh"
+    log_info "  ./test-dual-key.sh"
+    log_info "  ./test-mtc-primary.sh"
+    log_info "  ./test-mtc-dual.sh"
+    log_info "  ./test-mtc-alt.sh"
     log_info "Or run all: ./run-all-tests.sh"
     log_info "Teardown: ./teardown-env.sh"
 }

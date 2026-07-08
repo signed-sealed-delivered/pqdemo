@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Run all three signing mode tests sequentially and report aggregate results.
+# Run all e2e tests sequentially and report aggregate results.
 
 set -euo pipefail
 
@@ -38,13 +38,15 @@ run_test() {
 main() {
     log_info "=== E2E Test Suite ==="
 
-    run_test "tlog"   "${SCRIPT_DIR}/test-tlog.sh"
-    run_test "hybrid" "${SCRIPT_DIR}/test-hybrid.sh"
-    run_test "mtc"    "${SCRIPT_DIR}/test-mtc.sh"
+    run_test "tlog"        "${SCRIPT_DIR}/test-tlog.sh"
+    run_test "dual-key"    "${SCRIPT_DIR}/test-dual-key.sh"
+    run_test "mtc-primary" "${SCRIPT_DIR}/test-mtc-primary.sh"
+    run_test "mtc-dual"    "${SCRIPT_DIR}/test-mtc-dual.sh"
+    run_test "mtc-alt"     "${SCRIPT_DIR}/test-mtc-alt.sh"
 
     log_info "=== Results ==="
     local failures=0
-    for suite in tlog hybrid mtc; do
+    for suite in tlog dual-key mtc-primary mtc-dual mtc-alt; do
         local result="${RESULTS[${suite}]:-UNKNOWN}"
         if [[ "${result}" == "PASS" ]]; then
             log_info "  ${suite}: ${GREEN}${result}${NC}"

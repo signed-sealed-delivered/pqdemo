@@ -13,9 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Rekor multi-signer configuration
-# Rekor signs log entries with both classical (ECDSA) and post-quantum (ML-DSA-65)
-# signatures, ensuring additional SETs are always included in responses.
+# Rekor multi-signer configuration.
+# The ECDSA key signs entries classically (primary SET).
+# The ML-DSA key is an MTC batch cosigner: entries are collected into a Merkle
+# batch, the subtree root is cosigned with ML-DSA, and each entry receives an
+# MTCProof as an additional signed entry timestamp.
+# logOrigin MUST equal the base_url that lands in the trusted root for this log
+# (cosign trusted-root create --extended-rekor=url=...), because the cosignature
+# commits to log_origin and the verifier reconstructs it from the log's base_url.
+mtc:
+  logID: pqdemo-rekor
+  logOrigin: http://localhost:3000
+  logNumber: 1
+  batchSize: 50
+  flushInterval: 500ms
 signers:
   - signingSchemeOrKeyPath: "/etc/rekor-keys/rekor-ecdsa.pem"
   - signingSchemeOrKeyPath: "/etc/rekor-keys/rekor-mldsa.pem"
+    mtcCosigner: true
